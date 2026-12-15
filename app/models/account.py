@@ -67,7 +67,7 @@ class ParentAccount(Base):
     email: Mapped[str] = mapped_column(String(150), unique=True, index=True, nullable=False)
     phone: Mapped[str] = mapped_column(String(40), unique=True, index=True, nullable=False)
 
-    # Hashed password for future parent portal sign-in
+    # Hashed password for parent portal sign-in
     password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
 
     # Step 2: Emergency contact details (name, relationship, phone, etc.)
@@ -93,6 +93,11 @@ class ParentAccount(Base):
     learner_submissions: Mapped[list["ParentLearnerSubmission"]] = relationship(
         back_populates="parent",
         cascade="all, delete-orphan",
+    )
+
+    # Active/linked student accounts associated with this parent for portal login payloads
+    linked_students: Mapped[list["StudentAccount"]] = relationship(
+        back_populates="parent",
     )
 
 
@@ -133,3 +138,51 @@ class ParentLearnerSubmission(Base):
 
     # Back-reference to ParentAccount
     parent: Mapped["ParentAccount"] = relationship(back_populates="learner_submissions")
+
+
+class StudentAccount(Base):
+    """Stores student/learner portal credentials, class/section info, and parent linkage."""
+
+    __tablename__ = "student_accounts"
+
+    # Primary key for each student account
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+
+    # Unique Learner ID used for student portal login (e.g., BPAGEA2025-0001)
+    learner_id: Mapped[str] = mapped_column(String(60), unique=True, index=True, nullable=False)
+
+    # Learner full name and hashed password for student portal authentication
+    full_name: Mapped[str] = mapped_column(String(150), nullable=False)
+    password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
+
+    # Class, section, and school section theme context (e.g., pre_school, primary, jhs)
+    class_name: Mapped[str] = mapped_column(String(100), nullable=False)
+    section: Mapped[str | None] = mapped_column(String(60), nullable=True)
+    section_theme: Mapped[str | None] = mapped_column(String(30), nullable=True)
+
+    # Optional profile photo URL or path
+    profile_photo: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    # Optional foreign key to ParentAccount so parent login can include linked learners
+    parent_id: Mapped[int | None] = mapped_column(
+        Integer,
+        ForeignKey("parent_accounts.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+
+    # Account approval/lifecycle status (e.g., pending_approval, active/approved, suspended)
+    status: Mapped[str] = mapped_column(String(30), default="pending_approval", nullable=False)
+
+    # Forces a password change on first approved login if set to True
+    must_change_password: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+
+    # Record creation timestamp in UTC
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=utcnow,
+        nullable=False,
+    )
+
+    # Back-reference to ParentAccount
+    parent: Mapped["ParentAccount | None"] = relationship(back_populates="linked_students")
