@@ -1,9 +1,23 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-app = FastAPI(title="School Management System Backend")
+from app.api.routes.registration import router as registration_router
+from app.core.database import Base, engine
 
-# Allows frontend clients (web or mobile dev origins) to call this API without browser CORS blocks
+# Import models so SQLAlchemy registers every table on Base.metadata before create_all runs
+from app.models.account import ParentAccount, ParentLearnerSubmission, StaffAccount  # noqa: F401
+
+# Create tables in school_mobile_db if they do not already exist
+Base.metadata.create_all(bind=engine)
+
+# Initialize the FastAPI application instance
+app = FastAPI(
+    title="School Management System API",
+    version="0.1.0",
+    description="Account creation and registration status APIs for staff and parent portals.",
+)
+
+# Allow frontend clients (such as a browser or mobile test client) to call this API
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -12,8 +26,12 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# Mount the registration and status check routes (/auth/register/...)
+app.include_router(registration_router)
 
-# Quick endpoint to verify the server is running and reachable
-@app.get("/health")
+
+@app.get("/", tags=["Health"])
 def health_check():
-    return {"status": "ok"}
+    """Verify the FastAPI server is running."""
+    # Simple health endpoint to confirm the server responds cleanly
+    return {"status": "ok", "message": "School Management API is running"}
