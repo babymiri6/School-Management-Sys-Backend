@@ -40,11 +40,11 @@ class StaffAccount(Base):
     documents: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
     profile_photo: Mapped[str | None] = mapped_column(Text, nullable=True)
 
-    # New registrations always start as pending_approval until reviewed
+    # New registrations start as pending_approval until reviewed
     status: Mapped[str] = mapped_column(String(30), default="pending_approval", nullable=False)
 
     # Forces a password change upon first approved login if set to True
-    must_change_password: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    must_change_password: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 
     # Record creation timestamp in UTC
     created_at: Mapped[datetime] = mapped_column(
@@ -80,7 +80,7 @@ class ParentAccount(Base):
     status: Mapped[str] = mapped_column(String(30), default="pending_approval", nullable=False)
 
     # Tracks whether the user must update their password after approval
-    must_change_password: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    must_change_password: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 
     # Record creation timestamp in UTC
     created_at: Mapped[datetime] = mapped_column(
@@ -171,7 +171,7 @@ class StudentAccount(Base):
         index=True,
     )
 
-    # Account approval/lifecycle status (e.g., pending_approval, active/approved, suspended)
+    # Account approval/lifecycle status (e.g., pending_approval, approved, suspended, rejected, deactivated)
     status: Mapped[str] = mapped_column(String(30), default="pending_approval", nullable=False)
 
     # Forces a password change on first approved login if set to True
@@ -186,3 +186,39 @@ class StudentAccount(Base):
 
     # Back-reference to ParentAccount
     parent: Mapped["ParentAccount | None"] = relationship(back_populates="linked_students")
+
+
+class RevokedToken(Base):
+    """Tracks revoked JWT tokens/JTIs after logout so invalidated sessions cannot be reused."""
+
+    __tablename__ = "revoked_tokens"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    token_hash: Mapped[str] = mapped_column(String(128), unique=True, index=True, nullable=False)
+    jti: Mapped[str | None] = mapped_column(String(64), index=True, nullable=True)
+    portal: Mapped[str] = mapped_column(String(20), nullable=False)
+    account_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    revoked_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=utcnow,
+        nullable=False,
+    )
+
+
+class PasswordResetToken(Base):
+    """Stores 30-minute password reset tokens and enforces a 30-second request cooldown."""
+
+    __tablename__ = "password_reset_tokens"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    token_hash: Mapped[str] = mapped_column(String(128), unique=True, index=True, nullable=False)
+    portal: Mapped[str] = mapped_column(String(20), index=True, nullable=False)
+    account_id: Mapped[int] = mapped_column(Integer, index=True, nullable=False)
+    delivery_target: Mapped[str | None] = mapped_column(String(150), nullable=True)
+    used: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=utcnow,
+        nullable=False,
+    )

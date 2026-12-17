@@ -1,32 +1,48 @@
+from datetime import datetime, timedelta, timezone
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
-from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
+from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.permissions import get_permissions_for_role, has_permission
 from app.core.security import (
+    API_KEY,
+    PASSWORD_RESET_COOLDOWN_SECONDS,
+    PASSWORD_RESET_EXPIRE_MINUTES,
     create_access_token,
     decode_access_token,
+    generate_reset_token,
     hash_password,
+    hash_token,
+    validate_strong_password,
     verify_password,
 )
 from app.models.account import (
     ParentAccount,
     ParentLearnerSubmission,
+    PasswordResetToken,
+    RevokedToken,
     StaffAccount,
     StudentAccount,
 )
 from app.schemas.registration import (
     AccountStatusResponse,
+    CurrentSessionResponse,
+    ForgotPasswordRequest,
+    ForgotPasswordResponse,
     LinkedLearnerPayload,
+    LogoutResponse,
     ParentLoginResponse,
     ParentRegisterRequest,
     ParentUserPayload,
+    PasswordUpdateRequest,
+    PasswordUpdateResponse,
     PortalLoginRequest,
     RegisteredUserSummary,
     RegistrationCreatedResponse,
+    ResetTokenValidationResponse,
     StaffLoginResponse,
     StaffRegisterRequest,
     StaffUserPayload,
@@ -34,21 +50,87 @@ from app.schemas.registration import (
     StudentLearnerPayload,
     StudentLoginResponse,
     StudentRegisterRequest,
+    ApprovalDecisionRequest,
+    ApprovalDecisionResponse,
+    PendingApprovalsResponse,
+    PendingSubmissionItem,
+
 )
 
 # Group registration and status endpoints under /auth/register
 router = APIRouter(prefix="/auth/register", tags=["Registration & Status"])
 
+# Group portal login endpoints under /auth/login so /auth/register routes remain untouched
+login_router = APIRouter(prefix="/auth/login", tags=["Portal Login"])
+
+# Group session verification, logout, and password management endpoints under /auth
+auth_router = APIRouter(prefix="/auth", tags=["Session & Password Management"])
+
+# Group public reset token validation route at /resetpassword
+reset_router = APIRouter(tags=["Session & Password Management"])
+
 # HTTP Bearer scheme so Swagger UI exposes an Authorize button for JWT tokens
 bearer_scheme = HTTPBearer(auto_error=False)
 
+# API key header scheme so Swagger UI also shows an x-api-key field in Authorize
+api_key_scheme = APIKeyHeader(name="x-api-key", auto_error=False)
 
-def require_student_creation_permission(
+# Exact HTTP 403 status messages required for non-approved accounts on login
+NON_APPROVED_STATUS_MESSAGES: dict[str, str] = {
+    "pending_approval": "Account awaiting approval",
+    "suspended": "Account suspended",
+    "rejected": "Registration not approved",
+    "deactivated": "Account deactivated",
+}
+
+
+def _normalize_portal(portal: str) -> Literal["staff", "parent", "student"]:
+    """Normalize portal aliases ('user' -> 'staff') into canonical portal names."""
+    normalized = portal.strip().lower()
+    if normalized in ("staff", "user"):
+        return "staff"
+    if normalized == "parent":
+        return "parent"
+    if normalized == "student":
+        return "student"
+    raise HTTPException(
+        status_code=status.HTTP_404_NOT_FOUND,
+        detail=f"Unknown portal '{portal}'",
+    )
+
+
+def _load_account_by_portal(
+    db: Session,
+    portal: Literal["staff", "parent", "student"],
+    account_id: int,
+):
+    """Fetch the ORM record corresponding to the portal and account ID."""
+    if portal == "staff":
+        return db.query(StaffAccount).filter(StaffAccount.id == account_id).first()
+    if portal == "parent":
+        return db.query(ParentAccount).filter(ParentAccount.id == account_id).first()
+    return db.query(StudentAccount).filter(StudentAccount.id == account_id).first()
+
+
+def _verify_api_key_header(x_api_key: str | None) -> None:
+    """Validate x-api-key header when API_KEY is configured in the environment."""
+    # If API_KEY is configured in .env, require an exact match; otherwise accept any non-empty key if provided
+    if API_KEY:
+        if not x_api_key or x_api_key != API_KEY:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid or missing x-api-key header",
+            )
+
+
+def get_current_session(
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+    x_api_key: str | None = Depends(api_key_scheme),
     db: Session = Depends(get_db),
-) -> StaffAccount:
-    """Verify the caller is an approved staff member permitted to create student accounts."""
-    # Reject missing or malformed Bearer authorization headers
+) -> tuple[Literal["staff", "parent", "student"], StaffAccount | ParentAccount | StudentAccount, str, dict]:
+    """Decode Bearer JWT, check token revocation and x-api-key, and load the active account."""
+    _verify_api_key_header(x_api_key)
+
     if credentials is None or credentials.scheme.lower() != "bearer":
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -56,19 +138,23 @@ def require_student_creation_permission(
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    # Decode and validate the JWT token claims (raises 401 when expired or invalid)
-    payload = decode_access_token(credentials.credentials)
+    raw_token = credentials.credentials
+    payload = decode_access_token(raw_token)
 
-    # Restrict student account creation to tokens issued for the staff portal
-    if payload.get("portal") != "staff":
+    # Reject tokens that were revoked via POST /auth/logout
+    token_digest = hash_token(raw_token)
+    revoked = db.query(RevokedToken).filter(RevokedToken.token_hash == token_digest).first()
+    if revoked:
         raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Only staff accounts can create student accounts",
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Token has been revoked",
+            headers={"WWW-Authenticate": "Bearer"},
         )
 
-    # Extract and validate the staff account ID from the standard 'sub' claim
+    portal = _normalize_portal(str(payload.get("portal", "")))
+
     try:
-        staff_id = int(payload["sub"])
+        account_id = int(payload["sub"])
     except (KeyError, TypeError, ValueError):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -76,29 +162,46 @@ def require_student_creation_permission(
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    # Fetch the staff record and ensure the account is approved before allowing creation
-    staff = db.query(StaffAccount).filter(StaffAccount.id == staff_id).first()
-    if not staff:
+    account = _load_account_by_portal(db, portal, account_id)
+    if not account:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Staff account not found",
+            detail="Account not found",
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    if (staff.status or "").strip().lower() != "approved":
+    return portal, account, raw_token, payload
+
+
+def require_student_creation_permission(
+    session_data: tuple[Literal["staff", "parent", "student"], StaffAccount | ParentAccount | StudentAccount, str, dict] = Depends(
+        get_current_session
+    ),
+) -> StaffAccount:
+    """Verify the caller is an approved staff member permitted to create student accounts."""
+    portal, account, _, _ = session_data
+
+    # Restrict student account creation to tokens issued for the staff portal
+    if portal != "staff" or not isinstance(account, StaffAccount):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"Staff account cannot perform this action while status is '{staff.status}'",
+            detail="Only staff accounts can create student accounts",
+        )
+
+    if (account.status or "").strip().lower() != "approved":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Staff account cannot perform this action while status is '{account.status}'",
         )
 
     # Verify the staff member's role includes the create_student_accounts permission
-    if not has_permission(staff.role, "create_student_accounts"):
+    if not has_permission(account.role, "create_student_accounts"):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"Role '{staff.role}' does not have permission to create student accounts",
+            detail=f"Role '{account.role}' does not have permission to create student accounts",
         )
 
-    return staff
+    return account
 
 
 def create_student_account_record(
@@ -419,10 +522,6 @@ def get_all_users(
     return results
 
 
-# Group portal login endpoints under /auth/login so /auth/register routes remain untouched
-login_router = APIRouter(prefix="/auth/login", tags=["Portal Login"])
-
-
 def _verify_login_account(account, plain_password: str, password_attr: str = "password_hash") -> None:
     """Validate credentials first, then enforce account approval status before issuing a JWT."""
     # Look up the stored password hash dynamically so StudentAccount can also use password_hash
@@ -435,12 +534,16 @@ def _verify_login_account(account, plain_password: str, password_attr: str = "pa
             detail="Invalid credentials",
         )
 
-    # Block login if the account is still awaiting approval or not active/approved
+    # Block login with the exact status message when account is not approved
     normalized_status = (account.status or "").strip().lower()
     if normalized_status != "approved":
+        detail_message = NON_APPROVED_STATUS_MESSAGES.get(
+            normalized_status,
+            f"Account cannot sign in while status is '{account.status}'",
+        )
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"Account cannot sign in while status is '{account.status}'",
+            detail=detail_message,
         )
 
 
@@ -545,4 +648,469 @@ def login_student(payload: PortalLoginRequest, db: Session = Depends(get_db)):
         portal="student",
         must_change_password=student.must_change_password,
         learner=StudentLearnerPayload.model_validate(student),
+    )
+
+
+@auth_router.get("/me", response_model=CurrentSessionResponse)
+def get_me(
+    portal: Literal["staff", "parent", "student"] | None = Query(
+        default=None,
+        description="Optional expected portal ('staff', 'parent', or 'student') to enforce portal match",
+    ),
+    session_data: tuple[Literal["staff", "parent", "student"], StaffAccount | ParentAccount | StudentAccount, str, dict] = Depends(
+        get_current_session
+    ),
+):
+    """Verify current JWT session + x-api-key and return account_type, status, and must_change_password."""
+    current_portal, account, _, _ = session_data
+
+    # Reject mismatched portal requests when an expected portal is specified
+    if portal is not None and current_portal != portal:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Session account_type '{current_portal}' does not match requested portal '{portal}'",
+        )
+
+    if isinstance(account, StaffAccount):
+        return CurrentSessionResponse(
+            account_type="staff",
+            user_id=account.id,
+            full_name=account.full_name,
+            status=account.status,
+            must_change_password=account.must_change_password,
+            role=account.role,
+            department=account.department,
+            permissions=get_permissions_for_role(account.role),
+        )
+
+    if isinstance(account, ParentAccount):
+        return CurrentSessionResponse(
+            account_type="parent",
+            user_id=account.id,
+            full_name=account.full_name,
+            status=account.status,
+            must_change_password=account.must_change_password,
+        )
+
+    return CurrentSessionResponse(
+        account_type="student",
+        user_id=account.id,
+        full_name=account.full_name,
+        status=account.status,
+        must_change_password=account.must_change_password,
+        learner_id=account.learner_id,
+    )
+
+
+@auth_router.post("/logout", response_model=LogoutResponse)
+def logout_current_session(
+    session_data: tuple[Literal["staff", "parent", "student"], StaffAccount | ParentAccount | StudentAccount, str, dict] = Depends(
+        get_current_session
+    ),
+    db: Session = Depends(get_db),
+):
+    """Revoke the active JWT token so it cannot be reused after logout."""
+    current_portal, account, raw_token, payload = session_data
+    token_digest = hash_token(raw_token)
+
+    existing_revocation = (
+        db.query(RevokedToken).filter(RevokedToken.token_hash == token_digest).first()
+    )
+    if not existing_revocation:
+        db.add(
+            RevokedToken(
+                token_hash=token_digest,
+                jti=payload.get("jti"),
+                portal=current_portal,
+                account_id=account.id,
+            )
+        )
+        db.commit()
+
+    return LogoutResponse(
+        message="Logged out and token revoked successfully",
+        portal=current_portal,
+        revoked=True,
+    )
+
+
+@auth_router.patch("/{account_portal}/password/update", response_model=PasswordUpdateResponse)
+def update_portal_password(
+    account_portal: str,
+    payload: PasswordUpdateRequest,
+    session_data: tuple[Literal["staff", "parent", "student"], StaffAccount | ParentAccount | StudentAccount, str, dict] = Depends(
+        get_current_session
+    ),
+    db: Session = Depends(get_db),
+):
+    """Update password for user/staff, parent, or student; enforces policy and clears must_change_password."""
+    target_portal = _normalize_portal(account_portal)
+    current_portal, account, _, _ = session_data
+
+    # Enforce portal match between route segment and authenticated token
+    if current_portal != target_portal:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Session account_type '{current_portal}' does not match route '{target_portal}'",
+        )
+
+    # Verify current password before applying change
+    if not verify_password(payload.current_password, account.password_hash):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Current password is incorrect",
+        )
+
+    # Enforce minimum 8 chars, 1 uppercase (A-Z), and 1 digit (0-9)
+    validate_strong_password(payload.new_password)
+
+    # Update password hash and clear forced password-change flag
+    account.password_hash = hash_password(payload.new_password)
+    account.must_change_password = False
+    db.commit()
+    db.refresh(account)
+
+    return PasswordUpdateResponse(
+        message="Password updated successfully",
+        portal=target_portal,
+        must_change_password=account.must_change_password,
+    )
+
+
+@auth_router.post("/forgot-password/{account_portal}", response_model=ForgotPasswordResponse)
+def forgot_password(
+    account_portal: str,
+    payload: ForgotPasswordRequest,
+    db: Session = Depends(get_db),
+):
+    """Generate a 30-minute reset token with 30-second cooldown; routes student reset to parent."""
+    target_portal = _normalize_portal(account_portal)
+    now = datetime.now(timezone.utc)
+    routed_to: str | None = None
+
+    if target_portal == "staff":
+        account = (
+            db.query(StaffAccount)
+            .filter(
+                (StaffAccount.email == payload.identifier)
+                | (StaffAccount.phone == payload.identifier)
+            )
+            .first()
+        )
+        if not account:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Staff account not found")
+        routed_to = account.email or account.phone
+
+    elif target_portal == "parent":
+        account = (
+            db.query(ParentAccount)
+            .filter(
+                (ParentAccount.email == payload.identifier)
+                | (ParentAccount.phone == payload.identifier)
+            )
+            .first()
+        )
+        if not account:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Parent account not found")
+        routed_to = account.email or account.phone
+
+    else:
+        normalized_learner_id = payload.identifier.strip().upper()
+        account = (
+            db.query(StudentAccount)
+            .filter(StudentAccount.learner_id == normalized_learner_id)
+            .first()
+        )
+        if not account:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Student account not found")
+
+        # Never send reset directly to learner; route to linked parent/guardian email or phone
+        parent = account.parent
+        if not parent or not (parent.email or parent.phone):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="No linked parent/guardian contact found to route student password reset",
+            )
+        routed_to = parent.email or parent.phone
+
+    # Enforce 30-second cooldown between reset requests for the same account
+    recent_token = (
+        db.query(PasswordResetToken)
+        .filter(
+            PasswordResetToken.portal == target_portal,
+            PasswordResetToken.account_id == account.id,
+        )
+        .order_by(PasswordResetToken.created_at.desc())
+        .first()
+    )
+    if recent_token:
+        elapsed_seconds = (now - recent_token.created_at).total_seconds()
+        if elapsed_seconds < PASSWORD_RESET_COOLDOWN_SECONDS:
+            retry_after = max(1, int(PASSWORD_RESET_COOLDOWN_SECONDS - elapsed_seconds))
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=f"Please wait {retry_after} seconds before requesting another reset token",
+            )
+
+    raw_reset_token = generate_reset_token()
+    expires_at = now + timedelta(minutes=PASSWORD_RESET_EXPIRE_MINUTES)
+
+    reset_record = PasswordResetToken(
+        token_hash=hash_token(raw_reset_token),
+        portal=target_portal,
+        account_id=account.id,
+        delivery_target=routed_to,
+        used=False,
+        expires_at=expires_at,
+    )
+    db.add(reset_record)
+    db.commit()
+
+    return ForgotPasswordResponse(
+        message="Password reset token generated",
+        portal=target_portal,
+        expires_in_minutes=PASSWORD_RESET_EXPIRE_MINUTES,
+        cooldown_seconds=PASSWORD_RESET_COOLDOWN_SECONDS,
+        routed_to=routed_to,
+        reset_token=raw_reset_token,
+    )
+
+
+@reset_router.get("/resetpassword", response_model=ResetTokenValidationResponse)
+def validate_reset_password_token(
+    token: str = Query(..., min_length=1, description="Password reset token from reset link"),
+    db: Session = Depends(get_db),
+):
+    """Validate whether a password reset token is unused and within its 30-minute expiry window."""
+    now = datetime.now(timezone.utc)
+    record = (
+        db.query(PasswordResetToken)
+        .filter(PasswordResetToken.token_hash == hash_token(token))
+        .first()
+    )
+
+    if not record or record.used:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid or already used reset token",
+        )
+
+    if record.expires_at <= now:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Reset token has expired",
+        )
+
+    return ResetTokenValidationResponse(
+        valid=True,
+        portal=record.portal,
+        expires_at=record.expires_at,
+        message="Reset token is valid",
+    )
+
+# Group account and learner-link approval endpoints under /admin/approvals
+approval_router = APIRouter(prefix="/admin/approvals", tags=["Account Approvals"])
+
+
+def require_approval_permission(
+    session_data: tuple[
+        Literal["staff", "parent", "student"],
+        StaffAccount | ParentAccount | StudentAccount,
+        str,
+        dict,
+    ] = Depends(get_current_session),
+) -> StaffAccount:
+    """Ensure the caller is an approved staff member with the 'approve_accounts' permission."""
+    portal, account, _, _ = session_data
+
+    # Only staff tokens can access approval routes
+    if portal != "staff" or not isinstance(account, StaffAccount):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only staff accounts can review pending approvals",
+        )
+
+    # Approver's own account must be approved
+    if (account.status or "").strip().lower() != "approved":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Staff account cannot approve accounts while status is '{account.status}'",
+        )
+
+    # Check centralized role permissions for approve_accounts
+    if not has_permission(account.role, "approve_accounts"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Role '{account.role}' does not have permission to approve accounts",
+        )
+
+    return account
+
+
+def _decision_to_status(decision: Literal["approve", "reject"]) -> str:
+    """Map an approval decision ('approve' or 'reject') to the stored status string."""
+    # Matches the status values checked by login and status endpoints
+    return "approved" if decision == "approve" else "rejected"
+
+
+@approval_router.get("/pending", response_model=PendingApprovalsResponse)
+def list_pending_approvals(
+    db: Session = Depends(get_db),
+    _approver: StaffAccount = Depends(require_approval_permission),
+):
+    """Return all pending staff, parent, and student accounts plus pending learner submissions."""
+    pending_staff = (
+        db.query(StaffAccount)
+        .filter(StaffAccount.status == "pending_approval")
+        .order_by(StaffAccount.id.asc())
+        .all()
+    )
+    pending_parents = (
+        db.query(ParentAccount)
+        .filter(ParentAccount.status == "pending_approval")
+        .order_by(ParentAccount.id.asc())
+        .all()
+    )
+    pending_students = (
+        db.query(StudentAccount)
+        .filter(StudentAccount.status == "pending_approval")
+        .order_by(StudentAccount.id.asc())
+        .all()
+    )
+    pending_submissions = (
+        db.query(ParentLearnerSubmission)
+        .filter(ParentLearnerSubmission.link_status == "pending_approval")
+        .order_by(ParentLearnerSubmission.id.asc())
+        .all()
+    )
+
+    return PendingApprovalsResponse(
+        pending_staff=[StaffUserPayload.model_validate(item) for item in pending_staff],
+        pending_parents=[ParentUserPayload.model_validate(item) for item in pending_parents],
+        pending_students=[StudentLearnerPayload.model_validate(item) for item in pending_students],
+        pending_learner_submissions=[
+            PendingSubmissionItem.model_validate(item) for item in pending_submissions
+        ],
+    )
+
+
+@approval_router.patch("/staff/{account_id}", response_model=ApprovalDecisionResponse)
+def decide_staff_approval(
+    account_id: int,
+    payload: ApprovalDecisionRequest,
+    db: Session = Depends(get_db),
+    _approver: StaffAccount = Depends(require_approval_permission),
+):
+    """Approve or reject a pending staff account so they can sign in to the staff portal."""
+    staff = db.query(StaffAccount).filter(StaffAccount.id == account_id).first()
+    if not staff:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Staff account not found")
+
+    new_status = _decision_to_status(payload.decision)
+    staff.status = new_status
+    db.commit()
+    db.refresh(staff)
+
+    return ApprovalDecisionResponse(
+        id=staff.id,
+        target_type="staff",
+        status=staff.status,
+        message=f"Staff account {new_status}",
+    )
+
+
+@approval_router.patch("/parent/{account_id}", response_model=ApprovalDecisionResponse)
+def decide_parent_approval(
+    account_id: int,
+    payload: ApprovalDecisionRequest,
+    db: Session = Depends(get_db),
+    _approver: StaffAccount = Depends(require_approval_permission),
+):
+    """Approve or reject a pending parent account so they can sign in to the parent portal."""
+    parent = db.query(ParentAccount).filter(ParentAccount.id == account_id).first()
+    if not parent:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Parent account not found")
+
+    new_status = _decision_to_status(payload.decision)
+    parent.status = new_status
+    db.commit()
+    db.refresh(parent)
+
+    return ApprovalDecisionResponse(
+        id=parent.id,
+        target_type="parent",
+        status=parent.status,
+        message=f"Parent account {new_status}",
+    )
+
+
+@approval_router.patch("/student/{account_id}", response_model=ApprovalDecisionResponse)
+def decide_student_approval(
+    account_id: int,
+    payload: ApprovalDecisionRequest,
+    db: Session = Depends(get_db),
+    _approver: StaffAccount = Depends(require_approval_permission),
+):
+    """Approve or reject a pending student account so they can sign in to the student portal."""
+    student = db.query(StudentAccount).filter(StudentAccount.id == account_id).first()
+    if not student:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Student account not found")
+
+    new_status = _decision_to_status(payload.decision)
+    student.status = new_status
+    db.commit()
+    db.refresh(student)
+
+    return ApprovalDecisionResponse(
+        id=student.id,
+        target_type="student",
+        status=student.status,
+        message=f"Student account {new_status}",
+    )
+
+
+@approval_router.patch(
+    "/learner-submissions/{submission_id}",
+    response_model=ApprovalDecisionResponse,
+)
+def decide_learner_submission(
+    submission_id: int,
+    payload: ApprovalDecisionRequest,
+    db: Session = Depends(get_db),
+    _approver: StaffAccount = Depends(require_approval_permission),
+):
+    """Approve or reject a parent's learner link request and link existing student when approved."""
+    submission = (
+        db.query(ParentLearnerSubmission)
+        .filter(ParentLearnerSubmission.id == submission_id)
+        .first()
+    )
+    if not submission:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Learner submission not found",
+        )
+
+    new_status = _decision_to_status(payload.decision)
+    submission.link_status = new_status
+
+    # When linking an existing student by admission number is approved, attach parent_id
+    if payload.decision == "approve" and submission.mode == "link_existing" and submission.admission_number:
+        normalized_id = submission.admission_number.strip().upper()
+        student = (
+            db.query(StudentAccount)
+            .filter(StudentAccount.learner_id == normalized_id)
+            .first()
+        )
+        if student:
+            student.parent_id = submission.parent_id
+
+    db.commit()
+    db.refresh(submission)
+
+    return ApprovalDecisionResponse(
+        id=submission.id,
+        target_type="learner_submission",
+        status=submission.link_status,
+        message=f"Learner submission {new_status}",
     )

@@ -265,3 +265,104 @@ class StudentLoginResponse(BaseModel):
     portal: str = "student"
     must_change_password: bool
     learner: StudentLearnerPayload
+
+
+class CurrentSessionResponse(BaseModel):
+    """Response payload for GET /auth/me session verification."""
+
+    account_type: Literal["staff", "parent", "student"]
+    user_id: int
+    full_name: str
+    status: str
+    must_change_password: bool
+    role: str | None = None
+    department: str | None = None
+    learner_id: str | None = None
+    permissions: list[str] = Field(default_factory=list)
+
+
+class LogoutResponse(BaseModel):
+    """Response payload for POST /auth/logout."""
+
+    message: str
+    portal: str
+    revoked: bool = True
+
+
+class PasswordUpdateRequest(BaseModel):
+    """Request payload for PATCH /auth/{user|parent|student}/password/update."""
+
+    current_password: str = Field(..., min_length=1)
+    new_password: str = Field(..., min_length=8)
+
+
+class PasswordUpdateResponse(BaseModel):
+    """Response payload after a successful password update."""
+
+    message: str
+    portal: str
+    must_change_password: bool
+
+
+class ForgotPasswordRequest(BaseModel):
+    """Request payload for forgot-password flows (email/phone or learner_id)."""
+
+    identifier: str = Field(..., min_length=1)
+
+
+class ForgotPasswordResponse(BaseModel):
+    """Response payload for forgot-password requests."""
+
+    message: str
+    portal: str
+    expires_in_minutes: int
+    cooldown_seconds: int
+    routed_to: str | None = None
+    reset_token: str
+
+
+class ResetTokenValidationResponse(BaseModel):
+    """Response payload for GET /resetpassword?token=..."""
+
+    valid: bool
+    portal: str
+    expires_at: datetime
+    message: str
+
+class ApprovalDecisionRequest(BaseModel):
+    """Payload for approving or rejecting a pending staff, parent, student, or learner link."""
+
+    decision: Literal["approve", "reject"]
+    reason: str | None = Field(default=None, max_length=250)
+
+
+class PendingSubmissionItem(BaseModel):
+    """Pending learner link or new-learner request submitted during parent registration."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    parent_id: int
+    mode: str
+    admission_number: str | None = None
+    new_learner_data: dict[str, Any] | None = None
+    link_status: str
+    created_at: datetime
+
+
+class PendingApprovalsResponse(BaseModel):
+    """Lists all pending accounts and learner link requests awaiting review."""
+
+    pending_staff: list[StaffUserPayload] = Field(default_factory=list)
+    pending_parents: list[ParentUserPayload] = Field(default_factory=list)
+    pending_students: list[StudentLearnerPayload] = Field(default_factory=list)
+    pending_learner_submissions: list[PendingSubmissionItem] = Field(default_factory=list)
+
+
+class ApprovalDecisionResponse(BaseModel):
+    """Response returned after approving or rejecting an account or learner submission."""
+
+    id: int
+    target_type: Literal["staff", "parent", "student", "learner_submission"]
+    status: str
+    message: str

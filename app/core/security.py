@@ -1,4 +1,6 @@
+import hashlib
 import os
+import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -6,14 +8,18 @@ import bcrypt
 import jwt
 from fastapi import HTTPException, status
 
-# Read JWT settings from .env / environment variables
+# Read JWT and API settings from .env / environment variables
 JWT_SECRET_KEY: str = os.getenv("JWT_SECRET_KEY", "change-this-to-a-strong-secret-key")
 JWT_ALGORITHM: str = os.getenv("JWT_ALGORITHM", "HS256")
 ACCESS_TOKEN_EXPIRE_MINUTES: int = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "60"))
+API_KEY: str | None = os.getenv("API_KEY")
+PASSWORD_RESET_EXPIRE_MINUTES: int = int(os.getenv("PASSWORD_RESET_EXPIRE_MINUTES", "30"))
+PASSWORD_RESET_COOLDOWN_SECONDS: int = int(os.getenv("PASSWORD_RESET_COOLDOWN_SECONDS", "30"))
 
 
 def hash_password(plain_password: str) -> str:
     """Hash a plain-text password using bcrypt before storing it in PostgreSQL."""
+    # Encode plain text to UTF-8 bytes required by bcrypt
     password_bytes = plain_password.encode("utf-8")
     salt = bcrypt.gensalt()
     hashed = bcrypt.hashpw(password_bytes, salt)
@@ -31,6 +37,39 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
     )
 
 
+def hash_token(token: str) -> str:
+    """Compute a SHA-256 hex digest for storing revoked JWTs or reset tokens safely."""
+    # Hash tokens at rest so raw bearer/reset secrets are never persisted directly
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def generate_reset_token() -> str:
+    """Generate a high-entropy URL-safe reset token."""
+    return secrets.token_urlsafe(32)
+
+
+def validate_strong_password(password: str) -> None:
+    """Enforce minimum 8 chars, at least 1 uppercase letter (A-Z), and at least 1 digit (0-9)."""
+    # Check minimum length first for clear client feedback
+    if len(password) < 8:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Password must be at least 8 characters long",
+        )
+    # Require at least one uppercase ASCII/Unicode letter
+    if not any(ch.isupper() for ch in password):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Password must contain at least one uppercase letter (A-Z)",
+        )
+    # Require at least one numeric digit
+    if not any(ch.isdigit() for ch in password):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Password must contain at least one number (0-9)",
+        )
+
+
 def create_access_token(
     subject: str | int,
     portal: str,
@@ -45,9 +84,11 @@ def create_access_token(
         else timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
     )
 
+    # Include a unique 'jti' so individual tokens can be revoked on logout
     payload: dict[str, Any] = {
         "sub": str(subject),
         "portal": portal,
+        "jti": secrets.token_hex(16),
         "iat": int(now.timestamp()),
         "exp": int(expire.timestamp()),
     }
